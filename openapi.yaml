@@ -1,0 +1,516 @@
+openapi: 3.0.3
+info:
+  title: Smart Room Gateway API
+  version: 1.0.0-draft
+  description: |
+    Contract between the **Smart Room Gateway** (Python, owns MQTT, state cache, SQLite,
+    policy and approvals) and the **Web UI** (separate project, any framework).
+
+    ## Rules for the UI
+    - The UI talks ONLY to this API. Never to MQTT, never to the database.
+    - Device list, units, limits and allowed values come from `GET /devices`.
+      Do not hard-code them: build controls from the metadata.
+    - Treat every string from the API as untrusted text (escape it, never inject as HTML).
+    - Never store the approval PIN. Ask for it in a modal at the moment of the action.
+    - Show `stale`, `out_of_range` and `node_status` visibly: a stale reading must not look live.
+
+    ## Auth
+    Send `X-API-Key: <ui key>` on every call except `/health`.
+    `EventSource` cannot set headers, so `/stream` also accepts `?api_key=`.
+    Actions done through this API are logged with origin `web-ui` (Claude's are `claude`,
+    human approvals are `human`).
+
+    ## How it runs
+    The API lives **inside the MCP server process** and shares its state cache, approvals,
+    policy and database with Claude Desktop. It is up while Claude Desktop runs the server.
+    For UI development, run it alone:
+
+        python mcp_server.py --api-only --simulate     # fake devices, no hardware, own database
+        python mcp_server.py --api-only                # real MQTT, no Claude
+
+    Environment: `API_KEY`, `APPROVAL_PIN`, `API_PORT` (8000),
+    `API_CORS_ORIGINS` (default: localhost:5173 and :3000). Only listed origins get CORS headers.
+
+    ## Simulation helpers (only with `--simulate`, not part of the contract)
+    - `POST /_sim/approval` `{"device_id":"salon_buzzer","value":"ON"}`: pretend Claude asked for a sensitive action.
+    - `POST /_sim/shock`: trigger a shock event.
+
+    ## Timestamps
+    ISO 8601 UTC, e.g. `2026-11-29T10:15:30Z`.
+
+    ## Command rules (policy is enforced by the gateway, not the UI)
+    - `risk: low` -> executes immediately (200).
+    - `risk: sensitive` (buzzer, guard mode) -> the request must include the operator `pin`.
+      Missing pin = 403 `pin_required`, wrong pin = 403 `invalid_pin`.
+    - Rate limited -> 429 with `Retry-After`. 5 wrong PINs within 60 s also lock PIN checks for 60 s (429).
+    - After publishing, the gateway waits up to 1.5 s for the device to echo its new state.
+      `executed` = echo received. `sent_unconfirmed` = sent but the device did not answer.
+
+    ## Realtime
+    Use `GET /stream` (Server-Sent Events) after loading `GET /devices`; do not poll.
+
+    ## Not in v1 (reserved): rules, scenes. There is no chat endpoint: Claude Desktop is the agent.
+servers:
+  - url: http://127.0.0.1:8000/api/v1
+security:
+  - ApiKeyHeader: []
+tags:
+  - name: System
+  - name: Devices
+  - name: Security
+  - name: Approvals
+  - name: Audit
+  - name: Realtime
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Gateway and node status
+      security: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Health"}
+              example:
+                status: ok
+                mqtt_connected: true
+                node_status: online
+                node_last_seen: "2026-11-29T10:15:30Z"
+                version: 1.0.0-draft
+                uptime_s: 3600
+
+  /devices:
+    get:
+      tags: [Devices]
+      summary: All devices with metadata and current state
+      description: Call once at startup, then keep it updated with `/stream`.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  room: {type: string, example: salon}
+                  node_status: {$ref: "#/components/schemas/NodeStatus"}
+                  devices:
+                    type: array
+                    items: {$ref: "#/components/schemas/Device"}
+              example:
+                room: salon
+                node_status: online
+                devices:
+                  - device_id: salon_temp
+                    kind: sensor
+                    description: Room temperature (DHT11, +/-2 C accuracy)
+                    risk: read
+                    unit: C
+                    min: 0
+                    max: 50
+                    state: {value: 24.5, updated_at: "2026-11-29T10:15:25Z", age_s: 5.2, stale: false, out_of_range: false}
+                  - device_id: salon_presence
+                    kind: sensor
+                    description: PIR motion sensor
+                    risk: read
+                    value_type: bool
+                    state: {value: true, updated_at: "2026-11-29T10:15:20Z", age_s: 10.1, stale: false, out_of_range: false}
+                  - device_id: salon_fan
+                    kind: actuator
+                    description: Virtual fan (built-in LED)
+                    risk: low
+                    value_type: enum
+                    allowed_values: ["ON", "OFF"]
+                    state: {value: "OFF", updated_at: "2026-11-29T10:10:00Z", age_s: 330, stale: false, out_of_range: false}
+                  - device_id: salon_rgb
+                    kind: actuator
+                    description: RGB ambient light, each channel 0-255
+                    risk: low
+                    value_type: rgb
+                    channels: {r: {min: 0, max: 255}, g: {min: 0, max: 255}, b: {min: 0, max: 255}}
+                    state: {value: {r: 255, g: 0, b: 0}, updated_at: "2026-11-29T10:12:00Z", age_s: 210, stale: false, out_of_range: false}
+                  - device_id: salon_security
+                    kind: actuator
+                    description: Guard mode
+                    risk: sensitive
+                    value_type: enum
+                    allowed_values: ["ARM", "DISARM"]
+                    state: {value: DISARMED, updated_at: "2026-11-29T09:00:00Z", age_s: 4500, stale: false, out_of_range: false}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /devices/{device_id}:
+    get:
+      tags: [Devices]
+      summary: One device
+      parameters: [{$ref: "#/components/parameters/DeviceId"}]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Device"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /devices/{device_id}/command:
+    post:
+      tags: [Devices]
+      summary: Control an actuator
+      description: |
+        Examples: fan `{"value":"ON"}`, rgb `{"r":255,"g":0,"b":0}`,
+        buzzer `{"value":"ON","pin":"****"}`, guard `{"value":"ARM","pin":"****"}`.
+      parameters: [{$ref: "#/components/parameters/DeviceId"}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/CommandRequest"}
+      responses:
+        "200":
+          description: Executed or sent
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/CommandResult"}
+              example: {status: executed, device_id: salon_fan, command: "ON", confirmed_state: "ON"}
+        "400":
+          description: Rejected (unknown value, out of range, not an actuator)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              example: {status: rejected, error: "value must be one of ['ON', 'OFF']"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: Sensitive device and the pin is missing or wrong
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              example: {status: pin_required, error: "this device requires the operator PIN"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+        "503":
+          description: MQTT broker not connected
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /devices/{device_id}/history:
+    get:
+      tags: [Devices]
+      summary: Statistics and series for a sensor
+      parameters:
+        - {$ref: "#/components/parameters/DeviceId"}
+        - {name: minutes, in: query, schema: {type: integer, minimum: 1, maximum: 1440, default: 60}}
+        - {name: max_points, in: query, schema: {type: integer, minimum: 2, maximum: 500, default: 100}}
+      responses:
+        "200":
+          description: OK (count = 0 and empty series when there is no data)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/History"}
+              example:
+                device_id: salon_temp
+                unit: C
+                minutes: 60
+                count: 720
+                min: 22.1
+                max: 27.9
+                avg: 24.6
+                series:
+                  - {ts: "2026-11-29T09:20:00Z", v: 23.9}
+                  - {ts: "2026-11-29T09:25:00Z", v: 24.1}
+        "400":
+          description: Device is not a sensor
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /events:
+    get:
+      tags: [Security]
+      summary: Shock and tilt events from the guard
+      description: "`armed: true` means the alarm buzzer was triggered; false means a bump while disarmed."
+      parameters:
+        - {name: minutes, in: query, schema: {type: integer, minimum: 1, maximum: 1440, default: 60}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/SecurityEvent"}
+              example:
+                - {ts: "2026-11-29T10:14:02Z", device_id: salon_security, type: shock, value: 1.8, armed: true}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /approvals:
+    get:
+      tags: [Approvals]
+      summary: Actions waiting for (or recently given) human approval
+      description: |
+        Created when Claude requests a sensitive action. They expire after 120 s.
+        The existing minimal HTML approval page keeps working in parallel while this UI is built.
+      parameters:
+        - {name: status, in: query, schema: {type: string, enum: [pending, all], default: pending}}
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/Approval"}
+              example:
+                - {action_id: a3f9c1, device_id: salon_buzzer, command: "ON", status: pending, origin: claude, created_at: "2026-11-29T10:16:00Z", expires_at: "2026-11-29T10:18:00Z", result: null}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /approvals/{action_id}/decision:
+    post:
+      tags: [Approvals]
+      summary: Approve or deny a pending action (operator PIN required)
+      parameters:
+        - {name: action_id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, pin]
+              properties:
+                decision: {type: string, enum: [approve, deny]}
+                pin: {type: string}
+      responses:
+        "200":
+          description: Decision applied (approved actions are executed immediately)
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Approval"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403":
+          description: Wrong PIN
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+              example: {status: invalid_pin, error: "wrong PIN"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: Already decided or expired
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+
+  /audit:
+    get:
+      tags: [Audit]
+      summary: Audit log of every tool call and command (read-only)
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 500, default: 50}}
+        - {name: origin, in: query, schema: {type: string, enum: [claude, web-ui]}}
+        - {name: status, in: query, schema: {type: string}}
+      responses:
+        "200":
+          description: Newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/AuditEntry"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /stream:
+    get:
+      tags: [Realtime]
+      summary: Live updates (Server-Sent Events)
+      description: |
+        `new EventSource("http://127.0.0.1:8000/api/v1/stream?api_key=...")`.
+        Each message has an `event:` name and a JSON `data:` payload.
+        The browser reconnects automatically; on reconnect, reload `GET /devices`.
+
+        | event | data |
+        |---|---|
+        | `state` | `{"device_id":"salon_temp","state":{"value":24.5,"updated_at":"...","age_s":0,"stale":false,"out_of_range":false}}` |
+        | `security_event` | `{"ts":"...","device_id":"salon_security","type":"shock","value":1.8,"armed":true}` |
+        | `approval` | full Approval object (created, decided or expired) |
+        | `node_status` | `{"node_status":"offline","node_last_seen":"..."}` |
+        | `heartbeat` | `{"ts":"..."}` every 15 s |
+      security:
+        - ApiKeyQuery: []
+        - ApiKeyHeader: []
+      responses:
+        "200":
+          description: Event stream
+          content:
+            text/event-stream:
+              schema: {type: string}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+components:
+  securitySchemes:
+    ApiKeyHeader: {type: apiKey, in: header, name: X-API-Key}
+    ApiKeyQuery: {type: apiKey, in: query, name: api_key}
+
+  parameters:
+    DeviceId:
+      name: device_id
+      in: path
+      required: true
+      schema:
+        type: string
+        enum: [salon_temp, salon_humidity, salon_light, salon_presence, salon_tilt, salon_shock, salon_fan, salon_rgb, salon_buzzer, salon_security]
+
+  responses:
+    Unauthorized:
+      description: Missing or invalid API key
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    NotFound:
+      description: Unknown device or action id
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    RateLimited:
+      description: Too many requests
+      headers:
+        Retry-After: {schema: {type: integer}}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+
+  schemas:
+    NodeStatus: {type: string, enum: [online, offline, unknown]}
+
+    Health:
+      type: object
+      properties:
+        status: {type: string, example: ok}
+        mqtt_connected: {type: boolean}
+        simulated: {type: boolean, description: "true when running with --simulate"}
+        node_status: {$ref: "#/components/schemas/NodeStatus"}
+        node_last_seen: {type: string, format: date-time, nullable: true}
+        version: {type: string}
+        uptime_s: {type: integer}
+
+    RgbValue:
+      type: object
+      properties:
+        r: {type: integer, minimum: 0, maximum: 255}
+        g: {type: integer, minimum: 0, maximum: 255}
+        b: {type: integer, minimum: 0, maximum: 255}
+
+    DeviceState:
+      type: object
+      properties:
+        value:
+          description: number (sensors), boolean (presence, shock), string (ON/OFF, ARMED/DISARMED) or RGB
+          oneOf:
+            - {type: number}
+            - {type: boolean}
+            - {type: string}
+            - {$ref: "#/components/schemas/RgbValue"}
+        updated_at: {type: string, format: date-time}
+        age_s: {type: number}
+        stale: {type: boolean, description: "numeric sensors only: true when no update for 30 s (show as not live). Presence, shock and actuators publish on change, so they are never stale; use node_status for them."}
+        out_of_range: {type: boolean, description: "implausible reading (e.g. sensor glitch)"}
+
+    Device:
+      type: object
+      required: [device_id, kind, description, risk]
+      properties:
+        device_id: {type: string}
+        kind: {type: string, enum: [sensor, actuator]}
+        description: {type: string}
+        risk: {type: string, enum: [read, low, sensitive]}
+        unit: {type: string}
+        min: {type: number}
+        max: {type: number}
+        value_type: {type: string, enum: [bool, enum, rgb]}
+        allowed_values: {type: array, items: {type: string}}
+        channels: {type: object, additionalProperties: true}
+        max_duration_s: {type: integer}
+        state:
+          nullable: true
+          description: null until the first reading arrives
+          allOf:
+            - {$ref: "#/components/schemas/DeviceState"}
+
+    CommandRequest:
+      type: object
+      properties:
+        value: {type: string, description: "ON/OFF for fan and buzzer, ARM/DISARM for guard"}
+        r: {type: integer, minimum: 0, maximum: 255}
+        g: {type: integer, minimum: 0, maximum: 255}
+        b: {type: integer, minimum: 0, maximum: 255}
+        pin: {type: string, description: "operator PIN, required for risk=sensitive"}
+
+    CommandResult:
+      type: object
+      properties:
+        status: {type: string, enum: [executed, sent_unconfirmed]}
+        device_id: {type: string}
+        command: {type: string}
+        confirmed_state: {description: "state echoed by the device (absent when sent_unconfirmed)"}
+        note: {type: string}
+
+    History:
+      type: object
+      properties:
+        device_id: {type: string}
+        unit: {type: string, nullable: true}
+        minutes: {type: integer}
+        count: {type: integer}
+        min: {type: number, nullable: true}
+        max: {type: number, nullable: true}
+        avg: {type: number, nullable: true}
+        series:
+          type: array
+          description: booleans are 1 (true) / 0 (false)
+          items:
+            type: object
+            properties:
+              ts: {type: string, format: date-time}
+              v: {type: number}
+
+    SecurityEvent:
+      type: object
+      properties:
+        ts: {type: string, format: date-time}
+        device_id: {type: string}
+        type: {type: string, enum: [shock, tilt]}
+        value: {type: number}
+        armed: {type: boolean}
+
+    Approval:
+      type: object
+      properties:
+        action_id: {type: string}
+        device_id: {type: string}
+        command: {type: string}
+        status: {type: string, enum: [pending, denied, expired, executed, sent_unconfirmed, error]}
+        origin: {type: string, enum: [claude, web-ui]}
+        created_at: {type: string, format: date-time}
+        expires_at: {type: string, format: date-time}
+        result: {type: object, nullable: true, additionalProperties: true}
+
+    AuditEntry:
+      type: object
+      properties:
+        ts: {type: string, format: date-time}
+        origin: {type: string, enum: [claude, web-ui, human]}
+        action: {type: string, example: set_actuator}
+        args: {type: object, additionalProperties: true}
+        status: {type: string}
+        result_summary: {type: string}
+
+    Error:
+      type: object
+      properties:
+        status: {type: string, example: rejected}
+        error: {type: string}

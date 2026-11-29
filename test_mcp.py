@@ -1,7 +1,7 @@
 
 import asyncio
 from fastmcp import Client
-from led_mcp_server import mcp
+from mcp_server import mcp
 
 async def main():
     async with Client(mcp) as client:

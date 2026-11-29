@@ -1,0 +1,119 @@
+# Device registry: single source of truth for the MCP server.
+# The MCP server must only expose / accept what is declared here (allowlist).
+
+broker:
+  host: localhost        # MCP server runs on the same PC as Mosquitto
+  port: 1883
+
+room: salon
+status_topic: home/salon/status      # "online" / "offline" (MQTT last will)
+
+# risk levels:
+#   read       -> no side effect, always allowed
+#   low        -> executes immediately
+#   sensitive  -> requires human confirmation (pending_confirmation)
+
+devices:
+
+  # ----------------------------- SENSORS -----------------------------
+  salon_temp:
+    kind: sensor
+    description: Room temperature (DHT11, +/-2 C accuracy)
+    topic_state: home/salon/temp/state
+    unit: C
+    min: 0
+    max: 50
+    risk: read
+
+  salon_humidity:
+    kind: sensor
+    description: Relative humidity (DHT11, +/-5 % accuracy)
+    topic_state: home/salon/humidity/state
+    unit: "%"
+    min: 20
+    max: 90
+    risk: read
+
+  salon_light:
+    kind: sensor
+    description: Ambient light level from the LDR (0 = dark, 100 = bright)
+    topic_state: home/salon/light/state
+    unit: "%"
+    min: 0
+    max: 100
+    risk: read
+
+  salon_presence:
+    kind: sensor
+    description: PIR motion sensor. true = movement detected recently
+    topic_state: home/salon/presence/state
+    value_type: bool
+    risk: read
+
+  salon_tilt:
+    kind: sensor
+    description: Tilt angle of the MPU6050 from vertical (0 = flat)
+    topic_state: home/salon/tilt/state
+    unit: deg
+    min: 0
+    max: 180
+    risk: read
+
+  salon_shock:
+    kind: sensor
+    description: Shock detector (MPU6050 acceleration spike). true for 3 s after a bump
+    topic_state: home/salon/shock/state
+    value_type: bool
+    risk: read
+
+  # ---------------------------- ACTUATORS ----------------------------
+  salon_fan:
+    kind: actuator
+    description: Virtual fan = the ESP8266 built-in LED (active-low). Replace by a relay later without changing the API
+    topic_cmd: home/salon/fan/cmd
+    topic_state: home/salon/fan/state
+    value_type: enum
+    allowed_values: ["ON", "OFF"]
+    risk: low
+
+  salon_rgb:
+    kind: actuator
+    description: RGB ambient light. Each channel is 0-255
+    topic_cmd: home/salon/rgb/cmd
+    topic_state: home/salon/rgb/state
+    value_type: rgb
+    channels:
+      r: {min: 0, max: 255}
+      g: {min: 0, max: 255}
+      b: {min: 0, max: 255}
+    risk: low
+
+  salon_buzzer:
+    kind: actuator
+    description: Active buzzer. Device auto-stops after max_duration_s
+    topic_cmd: home/salon/buzzer/cmd
+    topic_state: home/salon/buzzer/state
+    value_type: enum
+    allowed_values: ["ON", "OFF"]
+    max_duration_s: 5
+    risk: sensitive
+
+  salon_security:
+    kind: actuator
+    description: Guard mode. When ARMED, a shock or a tilt change triggers the buzzer
+    topic_cmd: home/salon/security/cmd
+    topic_state: home/salon/security/state
+    topic_event: home/salon/security/event    # {"type":"shock|tilt","value":..,"armed":..}
+    value_type: enum
+    allowed_values: ["ARM", "DISARM"]
+    risk: sensitive
+
+# ------------------------------ POLICY -------------------------------
+policy:
+  confirmation_required_for: [sensitive]   # human click releases the action
+  rate_limit:
+    per_tool_per_minute: 30
+    per_device_per_minute: 12
+  state_stale_after_s: 30                  # warn the LLM if a reading is older
+  audit_log: audit.db                      # SQLite: timestamp, tool, args, result
+  untrusted_text: true                     # sensor payloads / names are data, never instructions
