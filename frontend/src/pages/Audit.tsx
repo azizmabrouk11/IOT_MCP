@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
     RefreshCw,
     FileText,
@@ -9,6 +9,7 @@ import {
     Clock,
 } from 'lucide-react'
 import { api } from '../services/api'
+import { useLiveData } from '../context/LiveDataContext'
 
 type AuditEntry = {
     ts: string
@@ -29,17 +30,37 @@ type AuditEntry = {
     result_summary: string
 }
 
+function getAuditKey(entry: AuditEntry) {
+    return [
+        entry.ts,
+        entry.origin,
+        entry.action,
+        JSON.stringify(entry.args ?? {}),
+        entry.status,
+        entry.result_summary,
+    ].join('|')
+}
+
 export default function Audit() {
-    const [entries, setEntries] = useState<AuditEntry[]>([])
+    const { auditEvents } = useLiveData()
+
+    const [historicalEntries, setHistoricalEntries] = useState<AuditEntry[]>([])
     const [loading, setLoading] = useState(true)
+    const [refreshing, setRefreshing] = useState(false)
     const [error, setError] = useState('')
     const [deviceFilter, setDeviceFilter] = useState('all')
 
-    const loadAudit = async () => {
+    const loadAudit = useCallback(async (manual = false) => {
+        if (manual) {
+            setRefreshing(true)
+        }
+
         try {
             setError('')
+
             const data = await api.getAudit() as AuditEntry[]
-            setEntries(Array.isArray(data) ? data : [])
+
+            setHistoricalEntries(Array.isArray(data) ? data : [])
         } catch (err) {
             setError(
                 err instanceof Error
@@ -48,16 +69,31 @@ export default function Audit() {
             )
         } finally {
             setLoading(false)
+            setRefreshing(false)
         }
-    }
+    }, [])
 
+    // Load existing audit records once.
     useEffect(() => {
         loadAudit()
+    }, [loadAudit])
 
-        const interval = setInterval(loadAudit, 5000)
+    // Combine historical REST records with live SSE records.
+    const entries = useMemo(() => {
+        const combined = new Map<string, AuditEntry>()
 
-        return () => clearInterval(interval)
-    }, [])
+        for (const entry of historicalEntries) {
+            combined.set(getAuditKey(entry), entry)
+        }
+
+        for (const entry of auditEvents) {
+            combined.set(getAuditKey(entry), entry)
+        }
+
+        return Array.from(combined.values()).sort(
+            (a, b) => new Date(b.ts).getTime() - new Date(a.ts).getTime()
+        )
+    }, [historicalEntries, auditEvents])
 
     const devices = Array.from(
         new Set(
@@ -114,11 +150,12 @@ export default function Audit() {
                 </div>
 
                 <button
-                    onClick={loadAudit}
-                    className="flex items-center gap-2 rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:bg-slate-800"
+                    onClick={() => loadAudit(true)}
+                    disabled={refreshing}
+                    className="flex items-center gap-2 rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:bg-slate-800 disabled:opacity-50"
                 >
                     <RefreshCw size={16} />
-                    Refresh
+                    {refreshing ? 'Refreshing...' : 'Refresh'}
                 </button>
             </div>
 
@@ -234,7 +271,7 @@ export default function Audit() {
 
                             return (
                                 <div
-                                    key={`${entry.ts}-${index}`}
+                                    key={`${getAuditKey(entry)}-${index}`}
                                     className="p-5"
                                 >
                                     <div className="flex flex-wrap items-start justify-between gap-3">

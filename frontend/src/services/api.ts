@@ -46,7 +46,7 @@ export const api = {
     apiRequest(`/devices/${deviceId}/history?minutes=${minutes}`),
 
   getApprovals: () => apiRequest('/approvals'),
-  
+
   decideApproval: (
     actionId: string,
     decision: 'approve' | 'deny',
@@ -60,4 +60,7 @@ export const api = {
   getEvents: () => apiRequest('/events'),
 
   getAudit: () => apiRequest('/audit'),
+
+  getStreamUrl: () =>
+    `${API_BASE_URL}/stream?api_key=${encodeURIComponent(API_KEY ?? '')}`,
 }

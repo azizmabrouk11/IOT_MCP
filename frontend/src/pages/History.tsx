@@ -1,7 +1,5 @@
-
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
-  History as HistoryIcon,
   RefreshCw,
   AlertCircle,
   Activity,
@@ -17,13 +15,7 @@ import {
   Tooltip,
 } from 'recharts'
 import { api } from '../services/api'
-
-type Device = {
-  device_id: string
-  kind: 'sensor' | 'actuator'
-  description?: string
-  unit?: string
-}
+import { useLiveData } from '../context/LiveDataContext'
 
 type HistoryPoint = {
   ts: string
@@ -50,33 +42,56 @@ type SecurityEvent = {
 }
 
 export default function HistoryPage() {
-  const [devices, setDevices] = useState<Device[]>([])
+  const {
+    devices,
+    securityEvents,
+    devicesLoaded,
+  } = useLiveData()
+  const devicesRef = useRef(devices)
+  devicesRef.current = devices
+
+  const [historicalEvents, setHistoricalEvents] = useState<SecurityEvent[]>([])
   const [selectedDevice, setSelectedDevice] = useState('all')
   const [histories, setHistories] = useState<SensorHistory[]>([])
-  const [events, setEvents] = useState<SecurityEvent[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
+  useEffect(() => {
+    api.getEvents()
+      .then((response) => {
+        const data = response as SecurityEvent[] | { events?: SecurityEvent[] }
+
+        const events = Array.isArray(data)
+          ? data
+          : data.events ?? []
+
+        setHistoricalEvents(events)
+      })
+      .catch((err) => {
+        console.error('Could not load historical security events:', err)
+        setError(
+          err instanceof Error
+            ? err.message
+            : 'Could not load historical security events'
+        )
+      })
+  }, [])
   async function loadHistory() {
+    if (!devicesLoaded) return
+
     setLoading(true)
     setError('')
 
     try {
-      const deviceData = await api.getDevices() as {
-        devices: Device[]
-      }
-
-      const sensors = deviceData.devices.filter(
+      const sensors = devicesRef.current.filter(
         (device) => device.kind === 'sensor'
       )
-
-      setDevices(deviceData.devices)
 
       const selectedSensors = selectedDevice === 'all'
         ? sensors
         : sensors.filter(
-            (device) => device.device_id === selectedDevice
-          )
+          (device) => device.device_id === selectedDevice
+        )
 
       const results = await Promise.all(
         selectedSensors.map(async (device) => {
@@ -88,16 +103,6 @@ export default function HistoryPage() {
       )
 
       setHistories(results)
-
-      const eventData = await api.getEvents() as SecurityEvent[]
-
-      setEvents(
-        selectedDevice === 'all'
-          ? eventData
-          : eventData.filter(
-              (event) => event.device_id === selectedDevice
-            )
-      )
     } catch (err) {
       setError(
         err instanceof Error
@@ -110,8 +115,32 @@ export default function HistoryPage() {
   }
 
   useEffect(() => {
-    loadHistory()
-  }, [selectedDevice])
+    if (devicesLoaded) {
+      loadHistory()
+    }
+  }, [selectedDevice, devicesLoaded])
+
+  const allSecurityEvents = [
+    ...historicalEvents,
+    ...securityEvents,
+  ]
+
+  const uniqueEvents = Array.from(
+    new Map(
+      allSecurityEvents.map((event) => [
+        `${event.ts}|${event.device_id}|${event.type}`,
+        event,
+      ])
+    ).values()
+  ).sort(
+    (a, b) => new Date(b.ts).getTime() - new Date(a.ts).getTime()
+  )
+
+  const filteredEvents = selectedDevice === 'all'
+    ? uniqueEvents
+    : uniqueEvents.filter(
+      (event) => event.device_id === selectedDevice
+    )
 
   function formatTime(timestamp: string) {
     return new Date(timestamp).toLocaleString()
@@ -145,7 +174,7 @@ export default function HistoryPage() {
 
         <button
           onClick={loadHistory}
-          disabled={loading}
+          disabled={loading || !devicesLoaded}
           className="flex items-center gap-2 rounded-lg border border-gray-300 px-4 py-2 text-sm hover:bg-gray-100 disabled:opacity-50 dark:border-gray-700 dark:hover:bg-gray-800"
         >
           <RefreshCw size={16} />
@@ -187,6 +216,10 @@ export default function HistoryPage() {
         <span className="text-xs text-gray-500">
           Last 60 minutes
         </span>
+
+        <span className="text-xs text-green-600">
+          Live security updates enabled
+        </span>
       </div>
 
       {/* Error */}
@@ -197,7 +230,7 @@ export default function HistoryPage() {
         </div>
       )}
 
-      {loading ? (
+      {!devicesLoaded || loading ? (
         <p className="text-gray-500">
           Loading history...
         </p>
@@ -231,7 +264,7 @@ export default function HistoryPage() {
                 <span className="text-sm">Security events</span>
               </div>
               <p className="mt-3 text-2xl font-bold">
-                {events.length}
+                {filteredEvents.length}
               </p>
             </div>
           </div>
@@ -243,7 +276,7 @@ export default function HistoryPage() {
             </h3>
 
             {histories.length === 0 ||
-            histories.every((item) => item.count === 0) ? (
+              histories.every((item) => item.count === 0) ? (
               <p className="rounded-xl border border-gray-200 bg-white p-6 text-sm text-gray-500 dark:border-gray-800 dark:bg-[#111827]">
                 No sensor readings available for this period.
               </p>
@@ -415,15 +448,15 @@ export default function HistoryPage() {
               Security events
             </h3>
 
-            {events.length === 0 ? (
+            {filteredEvents.length === 0 ? (
               <p className="rounded-xl border border-gray-200 bg-white p-6 text-sm text-gray-500 dark:border-gray-800 dark:bg-[#111827]">
                 No security events recorded during this period.
               </p>
             ) : (
               <div className="overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-[#111827]">
-                {events.map((event, index) => (
+                {filteredEvents.map((event, index) => (
                   <div
-                    key={`${event.ts}-${index}`}
+                    key={`${event.ts}-${event.device_id}-${index}`}
                     className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 p-4 last:border-0 dark:border-gray-800"
                   >
                     <div>
@@ -435,11 +468,10 @@ export default function HistoryPage() {
                       </p>
                     </div>
 
-                    <span className={`rounded-full px-3 py-1 text-xs font-medium ${
-                      event.armed
-                        ? 'bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300'
-                        : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300'
-                    }`}>
+                    <span className={`rounded-full px-3 py-1 text-xs font-medium ${event.armed
+                      ? 'bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300'
+                      : 'bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300'
+                      }`}>
                       {event.armed ? 'Alarm triggered' : 'System disarmed'}
                     </span>
                   </div>

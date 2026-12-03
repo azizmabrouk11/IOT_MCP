@@ -58,7 +58,7 @@ STATUS_TOPIC = REG["status_topic"]
 DB_PATH = BASE / ("audit_sim.db" if SIMULATE else POLICY.get("audit_log", "audit.db"))
 
 REQUIRE_CONFIRMATION = os.getenv("REQUIRE_CONFIRMATION", "1") != "0"
-APPROVAL_PIN = "1234"  # Change this PIN to protect the approval page.
+APPROVAL_PIN = os.getenv("APPROVAL_PIN", "1234")  # Change this PIN to protect the approval page.
 APPROVAL_PORT = int(os.getenv("APPROVAL_PORT", "8799"))
 API_PORT = int(os.getenv("API_PORT", "8000"))
 API_KEY = os.getenv("API_KEY", "dev-ui-key")             # CHANGE IT (env var)
@@ -105,14 +105,41 @@ def db_query(sql, params=()):
         return _db.execute(sql, params).fetchall()
 
 
+
 def audit(tool: str, args: dict, result: dict, origin: str = "claude") -> dict:
     """Log every call (origin: claude | web-ui | human) and return the result."""
     try:
-        db_exec("INSERT INTO audit(ts,tool,args,status,result,origin) VALUES (?,?,?,?,?,?)",
-                (time.time(), tool, json.dumps(args, default=str),
-                 str(result.get("status", "ok")), json.dumps(result, default=str)[:2000], origin))
-    except Exception as e:  # logging must never break a call
+        now = time.time()
+        args_json = json.dumps(args, default=str)
+        result_json = json.dumps(result, default=str)
+        status = str(result.get("status", "ok"))
+
+        db_exec(
+            "INSERT INTO audit(ts,tool,args,status,result,origin) VALUES (?,?,?,?,?,?)",
+            (
+                now,
+                tool,
+                args_json,
+                status,
+                result_json[:2000],
+                origin,
+            ),
+        )
+
+        # Publish the new audit record to connected SSE clients.
+        publish_event("audit", {
+            "ts": iso(now),
+            "origin": origin,
+            "action": tool,
+            "args": args,
+            "status": status,
+            "result_summary": result_json[:200],
+        })
+
+    except Exception as e:
+        # Logging must never break a call.
         log.error("audit failed: %s", e)
+
     return result
 
 

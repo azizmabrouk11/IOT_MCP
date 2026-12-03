@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Frontend local environment variables
+frontend/.env.local
+
+# Local SQLite databases
+*.db
