@@ -26,7 +26,7 @@ API_KEY=dev-ui-key APPROVAL_PIN=1234 python mcp_server.py --api-only --simulate
    `risk: sensitive` devices need a PIN modal.
 4. Show `stale`, `out_of_range` and `node_status` clearly. A stale value must not look live.
 5. Never store the PIN or the API key in code. Escape every string from the API.
-6. The old minimal approval page (`http://127.0.0.1:8765`) keeps working in parallel while you build yours.
+6. The old minimal approval page (`http://127.0.0.1:8799` by default; configurable with `APPROVAL_PORT`) keeps working in parallel while you build yours.
 
 ## Quick check
 ```

@@ -43,7 +43,7 @@ const char* MQTT_PASS = nullptr;
 
 // Hardware quirks - flip if behaviour is inverted
 #define RGB_COMMON_ANODE  false
-#define LDR_INVERT        false   // true if higher voltage = darker
+#define LDR_INVERT        true   // true if higher voltage = darker
 
 // Tuning
 #define SENSOR_PERIOD_MS   5000

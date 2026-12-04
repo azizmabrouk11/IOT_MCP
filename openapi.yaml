@@ -338,6 +338,7 @@ paths:
         | `state` | `{"device_id":"salon_temp","state":{"value":24.5,"updated_at":"...","age_s":0,"stale":false,"out_of_range":false}}` |
         | `security_event` | `{"ts":"...","device_id":"salon_security","type":"shock","value":1.8,"armed":true}` |
         | `approval` | full Approval object (created, decided or expired) |
+        | `audit` | `{"ts":"...","origin":"web-ui","action":"set_actuator","args":{},"status":"executed","result_summary":"..."}` |
         | `node_status` | `{"node_status":"offline","node_last_seen":"..."}` |
         | `heartbeat` | `{"ts":"..."}` every 15 s |
       security:
